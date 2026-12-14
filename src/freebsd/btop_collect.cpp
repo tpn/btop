@@ -129,6 +129,7 @@ namespace Shared {
 		int ncpu;
 		size_t len = sizeof(ncpu);
 		if (sysctl(mib, 2, &ncpu, &len, nullptr, 0) == -1) {
+			coreCount = 1;
 			Logger::warning("Could not determine number of cores, defaulting to 1.");
 		} else {
 			coreCount = ncpu;
@@ -1006,12 +1007,16 @@ namespace Proc {
 	static std::unordered_set<size_t> dead_procs;
 
 	string get_status(char s) {
-		if (s & SRUN) return "Running";
-		if (s & SSLEEP) return "Sleeping";
-		if (s & SIDL) return "Idle";
-		if (s & SSTOP) return "Stopped";
-		if (s & SZOMB) return "Zombie";
-		return "Unknown";
+		switch (s) {
+			case SRUN: return "Running";
+			case SSLEEP: return "Sleeping";
+			case SIDL: return "Idle";
+			case SSTOP: return "Stopped";
+			case SZOMB: return "Zombie";
+			case SWAIT: return "Waiting";
+			case SLOCK: return "Blocked";
+			default: return "Unknown";
+		}
 	}
 
 	//* Get detailed info for selected process
@@ -1086,7 +1091,9 @@ namespace Proc {
 		}
 		if (tree_mode_change) is_tree_mode = tree;
 
-		const int cmult = (per_core) ? Shared::coreCount : 1;
+		// ki_pctcpu is already relative to a single CPU.
+		const double cpu_scale = 100.0 / Shared::kfscale / (per_core ? 1 : Shared::coreCount);
+		const double cpu_limit = per_core ? 100.0 * Shared::coreCount : 100.0;
 		bool got_detailed = false;
 
 		static vector<size_t> found;
@@ -1113,7 +1120,7 @@ namespace Proc {
 			found.clear();
 			struct timeval currentTime;
 			gettimeofday(&currentTime, nullptr);
-			const double timeNow = currentTime.tv_sec + (currentTime.tv_usec / 1'000'000);
+			const double timeNow = currentTime.tv_sec + (currentTime.tv_usec / 1'000'000.0);
 
 			int count = 0;
 			char buf[_POSIX2_LINE_MAX];
@@ -1171,21 +1178,15 @@ namespace Proc {
 				new_proc.p_nice = kproc->ki_nice;
 				new_proc.state = kproc->ki_stat;
 
-				int cpu_t = 0;
-				cpu_t 	= kproc->ki_rusage.ru_utime.tv_sec * 1'000'000 + kproc->ki_rusage.ru_utime.tv_usec
-						+ kproc->ki_rusage.ru_stime.tv_sec * 1'000'000 + kproc->ki_rusage.ru_stime.tv_usec;
-
 				new_proc.mem = kproc->ki_rssize * Shared::pageSize;
 				new_proc.threads = kproc->ki_numthreads;
 
 				//? Process cpu usage since last update
-				new_proc.cpu_p = clamp((100.0 * kproc->ki_pctcpu / Shared::kfscale) * cmult, 0.0, 100.0 * Shared::coreCount);
+				new_proc.cpu_p = clamp(kproc->ki_pctcpu * cpu_scale, 0.0, cpu_limit);
 
-				//? Process cumulative cpu usage since process start
-				new_proc.cpu_c = (double)(cpu_t * Shared::clkTck / 1'000'000) / max(1.0, timeNow - new_proc.cpu_s);
-
-				//? Update cached value with latest cpu times
-				new_proc.cpu_t = cpu_t;
+				//? FreeBSD reports cumulative CPU time in microseconds.
+				new_proc.cpu_t = kproc->ki_runtime;
+				new_proc.cpu_c = (new_proc.cpu_t / 1'000'000.0) / max(1.0, timeNow - new_proc.cpu_s);
 
 				if (show_detailed and not got_detailed and new_proc.pid == detailed_pid) {
 					got_detailed = true;
