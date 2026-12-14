@@ -599,34 +599,24 @@ namespace Mem {
 		auto &mem = current_mem;
 		static bool snapped = (getenv("BTOP_SNAPPED") != nullptr);
 
-		int mib[4];
-		u_int memActive, memWire, cachedMem, freeMem;
-		size_t len;
+		// FreeBSD reports page counts as u_int. Widen before converting to bytes.
+		const auto page_bytes = [](const char* name) -> uint64_t {
+			u_int pages = 0;
+			size_t len = sizeof(pages);
+			if (sysctlbyname(name, &pages, &len, nullptr, 0) == -1) {
+				static std::unordered_set<string> warned;
+				if (warned.emplace(name).second) Logger::warning("Could not read {}", name);
+				return 0;
+			}
+			return static_cast<uint64_t>(pages) * Shared::pageSize;
+		};
 
-   		len = 4; sysctlnametomib("vm.stats.vm.v_active_count", mib, &len);
-		len = sizeof(memActive);
-		sysctl(mib, 4, &(memActive), &len, nullptr, 0);
-		memActive *= Shared::pageSize;
-
-		len = 4; sysctlnametomib("vm.stats.vm.v_wire_count", mib, &len);
-		len = sizeof(memWire);
-		sysctl(mib, 4, &(memWire), &len, nullptr, 0);
-		memWire *= Shared::pageSize;
-
-		mem.stats.at("used") = memWire + memActive;
-		mem.stats.at("available") = Shared::totalMem - memActive - memWire;
-
-		len = sizeof(cachedMem);
-   		len = 4; sysctlnametomib("vm.stats.vm.v_cache_count", mib, &len);
-   		sysctl(mib, 4, &(cachedMem), &len, nullptr, 0);
-   		cachedMem *= Shared::pageSize;
-   		mem.stats.at("cached") = cachedMem;
-
-		len = sizeof(freeMem);
-   		len = 4; sysctlnametomib("vm.stats.vm.v_free_count", mib, &len);
-   		sysctl(mib, 4, &(freeMem), &len, nullptr, 0);
-   		freeMem *= Shared::pageSize;
-   		mem.stats.at("free") = freeMem;
+		const auto used = page_bytes("vm.stats.vm.v_active_count") + page_bytes("vm.stats.vm.v_wire_count");
+		mem.stats.at("used") = used;
+		mem.stats.at("available") = Shared::totalMem - min(used, Shared::totalMem);
+		// v_cache_count is a compatibility stub and may be absent on newer kernels.
+		mem.stats.at("cached") = 0;
+		mem.stats.at("free") = page_bytes("vm.stats.vm.v_free_count");
 
 		if (show_swap) {
 			char buf[_POSIX2_LINE_MAX];
