@@ -495,12 +495,24 @@ namespace Menu {
 				"",
 				"True or False."},
 			{"cpu_sensor",
-				"Cpu temperature sensor.",
+				"CPU temperature sensor.",
 				"",
+		#ifdef __FreeBSD__
+				"Auto uses the first ACPI thermal zone or",
+				"the average of the available CPU sensors.",
+				"",
+				"Select a core, the maximum or average,",
+				"or a NUMA node's hottest core.",
+				"",
+				"With core temperatures enabled, N0 and N1",
+				"show each node's hottest core when space",
+				"allows."},
+		#else
 				"Select the sensor that corresponds to",
 				"your cpu temperature.",
 				"",
 				"Set to \"Auto\" for auto detection."},
+		#endif
 			{"show_coretemp",
 				"Show temperatures for cpu cores.",
 				"",
@@ -512,8 +524,13 @@ namespace Menu {
 				"Can be needed on certain cpus to get correct",
 				"temperature for correct core.",
 				"",
+		#ifdef __FreeBSD__
+				"Use sysctl dev.cpu.N.temperature to check",
+				"the sensor for logical CPU N.",
+		#else
 				"Use lm-sensors or similar to see which cores",
 				"are reporting temperatures on your machine.",
+		#endif
 				"",
 				"Format: \"X:Y\"",
 				"X=core with wrong temp.",

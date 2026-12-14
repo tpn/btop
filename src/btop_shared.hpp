@@ -23,6 +23,7 @@ tab-size = 4
 #include <cstdint>
 #include <deque>
 #include <filesystem>
+#include <map>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -231,6 +232,7 @@ namespace Cpu {
 		};
 		vector<deque<long long>> core_percent;
 		vector<deque<long long>> temp;
+		std::map<int, int> node_temp_max; // Hottest core on each NUMA node, in Celsius
 		long long temp_max = 0;
 		array<double, 3> load_avg;
 		float usage_watts = 0;
