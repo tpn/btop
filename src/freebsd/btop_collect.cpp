@@ -67,6 +67,7 @@ tab-size = 4
 #include "../btop_log.hpp"
 #include "../btop_shared.hpp"
 #include "../btop_tools.hpp"
+#include "sensors.hpp"
 
 using std::clamp, std::string_literals::operator""s, std::cmp_equal, std::cmp_less, std::cmp_greater;
 using std::ifstream, std::numeric_limits, std::streamsize, std::round, std::max, std::min;
@@ -84,7 +85,7 @@ namespace Cpu {
 	cpu_info current_cpu;
 	bool got_sensors = false, cpu_temp_only = false, supports_watts = false;
 
-	//* Populate found_sensors map
+	//* Discover CPU and ACPI temperature sensors
 	bool get_sensors();
 
 	//* Get current cpu clock speed
@@ -93,16 +94,7 @@ namespace Cpu {
 	//* Search /proc/cpuinfo for a cpu name
 	string get_cpuName();
 
-	struct Sensor {
-		fs::path path;
-		string label;
-		int64_t temp = 0;
-		int64_t high = 0;
-		int64_t crit = 0;
-	};
-
-	string cpu_sensor;
-	vector<string> core_sensors;
+	static Sensors::Sources sensors;
 	std::unordered_map<int, int> core_mapping;
 }  // namespace Cpu
 
@@ -175,6 +167,10 @@ namespace Shared {
 		Cpu::current_cpu.temp.insert(Cpu::current_cpu.temp.begin(), Shared::coreCount + 1, {});
 		Cpu::core_old_totals.insert(Cpu::core_old_totals.begin(), Shared::coreCount, 0);
 		Cpu::core_old_idles.insert(Cpu::core_old_idles.begin(), Shared::coreCount, 0);
+		Logger::debug("Init -> Cpu::get_sensors()");
+		Cpu::got_sensors = Cpu::get_sensors();
+		Logger::debug("Init -> Cpu::get_core_mapping()");
+		Cpu::core_mapping = Cpu::get_core_mapping();
 		Logger::debug("Init -> Cpu::collect()");
 		Cpu::collect();
 		for (auto &[field, vec] : Cpu::current_cpu.cpu_percent) {
@@ -182,10 +178,6 @@ namespace Shared {
 		}
 		Logger::debug("Init -> Cpu::get_cpuName()");
 		Cpu::cpuName = Cpu::get_cpuName();
-		Logger::debug("Init -> Cpu::get_sensors()");
-		Cpu::got_sensors = Cpu::get_sensors();
-		Logger::debug("Init -> Cpu::get_core_mapping()");
-		Cpu::core_mapping = Cpu::get_core_mapping();
 
 		//? Init for namespace Mem
 		Mem::old_uptime = system_uptime();
@@ -224,58 +216,55 @@ namespace Cpu {
 		return trim_name(string(buffer));
 	}
 
-	bool get_sensors() {
-		got_sensors = false;
-		if (Config::getB("show_coretemp") and Config::getB("check_temp")) {
-			int32_t temp;
-			size_t size = sizeof(temp);
-			if (sysctlbyname("dev.cpu.0.temperature", &temp, &size, nullptr, 0) < 0) {
-				Logger::warning("Could not get temp sensor - maybe you need to load the coretemp module");
-			} else {
-				got_sensors = true;
-				int temp;
-				size_t size = sizeof(temp);
-				sysctlbyname("dev.cpu.0.coretemp.tjmax", &temp, &size, nullptr, 0); //assuming the max temp is same for all cores
-				temp = (temp - 2732) / 10; // since it's an int, it's multiplied by 10, and offset to absolute zero...
-				current_cpu.temp_max = temp;
-			}
-		}
-		return got_sensors;
+	static auto read_sensor(const string& name) -> std::optional<int> {
+		int value;
+		size_t size = sizeof(value);
+		if (sysctlbyname(name.c_str(), &value, &size, nullptr, 0) == -1 or size != sizeof(value))
+			return std::nullopt;
+		return value;
 	}
 
-	void update_sensors() {
-		int temp = 0;
-		int p_temp = 0;
-		int found = 0;
-		bool got_package = false;
-		size_t size = sizeof(p_temp);
-		if (sysctlbyname("hw.acpi.thermal.tz0.temperature", &p_temp, &size, nullptr, 0) >= 0) {
-			got_package = true;
-			p_temp = (p_temp - 2732) / 10; // since it's an int, it's multiplied by 10, and offset to absolute zero...
+	bool get_sensors() {
+		sensors = Sensors::discover(Shared::coreCount, read_sensor);
+		available_sensors = sensors.choices;
+		current_cpu.temp_max = sensors.tjmax;
+		cpu_temp_only = sensors.cores.empty();
+		if (cpu_temp_only and sensors.zones.empty()) {
+			if (Config::getB("check_temp"))
+				Logger::warning("No CPU temperatures found. Check whether coretemp or amdtemp is loaded.");
+			return false;
 		}
+		Logger::debug("Detected {} CPU temperature choices across {} NUMA nodes", available_sensors.size() - 1, sensors.nodes.size());
+		return true;
+	}
 
-		size = sizeof(temp);
-		for (int i = 0; i < Shared::coreCount; i++) {
-			string s = "dev.cpu." + std::to_string(i) + ".temperature";
-			if (sysctlbyname(s.c_str(), &temp, &size, nullptr, 0) >= 0) {
-				temp = (temp - 2732) / 10;
-				if (not got_package) {
-					p_temp += temp;
-					found++;
-				}
-				if (cmp_less(i + 1, current_cpu.temp.size())) {
-					current_cpu.temp.at(i + 1).push_back(temp);
-					if (current_cpu.temp.at(i + 1).size() > 20)
-						current_cpu.temp.at(i + 1).pop_front();
-				}
+	static void update_sensors() {
+		const auto& choice = Config::getS("cpu_sensor");
+		static string last_choice;
+		if (choice != last_choice) {
+			current_cpu.temp.front().clear();
+			last_choice = choice;
+		}
+		const bool show_cores = Config::getB("show_coretemp") and not cpu_temp_only;
+		auto temperatures = Sensors::sample(sensors, choice, read_sensor, show_cores);
+		current_cpu.node_temp_max = std::move(temperatures.node_max);
+
+		const auto record = [](deque<long long>& history, std::optional<int> value) {
+			if (not value) {
+				if (not history.empty()) redraw = true;
+				history.clear();
+				return;
+			}
+			history.push_back(*value);
+			if (history.size() > 20) history.pop_front();
+		};
+		record(current_cpu.temp.front(), temperatures.cpu);
+		if (show_cores) {
+			for (const auto& [cpu, sensor] : core_mapping) {
+				if (sensor >= 0 and cmp_less(sensor, temperatures.cores.size()))
+					record(current_cpu.temp.at(cpu + 1), temperatures.cores.at(sensor));
 			}
 		}
-
-		if (not got_package) p_temp /= found;
-		current_cpu.temp.at(0).push_back(p_temp);
-		if (current_cpu.temp.at(0).size() > 20)
-			current_cpu.temp.at(0).pop_front();
-
 	}
 
 	string get_cpuHz() {
@@ -296,38 +285,17 @@ namespace Cpu {
 			core_map[i] = i;
 		}
 
-		//? If core mapping from cpuinfo was incomplete try to guess remainder, if missing completely, map 0-0 1-1 2-2 etc.
-		if (cmp_less(core_map.size(), Shared::coreCount)) {
-			if (Shared::coreCount % 2 == 0 and (long) core_map.size() == Shared::coreCount / 2) {
-				for (int i = 0, n = 0; i < Shared::coreCount / 2; i++) {
-					if (std::cmp_greater_equal(n, core_sensors.size())) n = 0;
-					core_map[Shared::coreCount / 2 + i] = n++;
-				}
-			} else {
-				core_map.clear();
-				for (int i = 0, n = 0; i < Shared::coreCount; i++) {
-					if (std::cmp_greater_equal(n, core_sensors.size())) n = 0;
-					core_map[i] = n++;
-				}
-			}
-		}
-
-		//? Apply user set custom mapping if any
-		const auto &custom_map = Config::getS("cpu_core_map");
-		if (not custom_map.empty()) {
+		for (const auto& entry : ssplit(Config::getS("cpu_core_map"))) {
+			const auto ids = ssplit(entry, ':');
+			if (ids.size() != 2) continue;
 			try {
-				for (const auto &split : ssplit(custom_map)) {
-					const auto vals = ssplit(split, ':');
-					if (vals.size() != 2) continue;
-					int change_id = std::stoi(vals.at(0));
-					int new_id = std::stoi(vals.at(1));
-					if (not core_map.contains(change_id) or cmp_greater(new_id, core_sensors.size())) continue;
-					core_map.at(change_id) = new_id;
-				}
-			} catch (...) {
+				const int cpu = std::stoi(ids.at(0)), sensor = std::stoi(ids.at(1));
+				if (core_map.contains(cpu) and core_map.contains(sensor) and not sensors.cores.at(sensor).name.empty())
+					core_map.at(cpu) = sensor;
+			} catch (const std::exception&) {
+				continue;
 			}
 		}
-
 		return core_map;
 	}
 

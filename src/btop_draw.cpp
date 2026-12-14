@@ -602,13 +602,14 @@ namespace Cpu {
 		auto& temp_scale = Config::getS("temp_scale");
 		auto cpu_bottom = Config::getB("cpu_bottom");
 		const auto safe_cpu_temp_max = cpu.temp_max <= 0 ? 90 : cpu.temp_max;
+		static const deque<long long> no_temps;
+		const auto& cpu_temps = cpu.temp.empty() ? no_temps : cpu.temp.front();
 
 		const string& title_left = Theme::c("cpu_box") + (cpu_bottom ? Symbols::title_left_down : Symbols::title_left);
 		const string& title_right = Theme::c("cpu_box") + (cpu_bottom ? Symbols::title_right_down : Symbols::title_right);
 		static int bat_pos = 0, bat_len = 0;
 		if (safeVal(cpu.cpu_percent, "total"s).empty()
-			or safeVal(cpu.core_percent, 0).empty()
-			or (show_temps and safeVal(cpu.temp, 0).empty())) return "";
+			or safeVal(cpu.core_percent, 0).empty()) return "";
 
 		string out;
 		out.reserve(width * height);
@@ -753,8 +754,8 @@ namespace Cpu {
 
 			if (show_temps) {
 				temp_graphs.clear();
-				temp_graphs.emplace_back(5, 1, "temp", safeVal(cpu.temp, 0), graph_symbol, false, false, safe_cpu_temp_max, -23);
-				if (not hide_cores and b_column_size > 1) {
+				temp_graphs.emplace_back(5, 1, "temp", cpu_temps, graph_symbol, false, false, safe_cpu_temp_max, -23);
+				if (not hide_cores and b_column_size > 1 and cpu.temp.size() > 1) {
 					for (const auto& i : iota((size_t)1, cpu.temp.size())) {
 						temp_graphs.emplace_back(5, 1, "temp", safeVal(cpu.temp, i), graph_symbol, false, false, safe_cpu_temp_max, -23);
 					}
@@ -875,12 +876,17 @@ namespace Cpu {
 			out += Mv::to(b_y + 1, b_x + 1) + Theme::c("main_fg") + Fx::b + "CPU " + cpu_meter(safeVal(cpu.cpu_percent, "total"s).back())
 				+ Theme::g("cpu").at(clamp(safeVal(cpu.cpu_percent, "total"s).back(), 0ll, 100ll)) + rjust(to_string(safeVal(cpu.cpu_percent, "total"s).back()), 4) + Theme::c("main_fg") + '%';
 			if (show_temps) {
-				const auto [temp, unit] = celsius_to(safeVal(cpu.temp, 0).back(), temp_scale);
-				const auto temp_color = Theme::g("temp").at(clamp(safeVal(cpu.temp, 0).back() * 100 / safe_cpu_temp_max, 0ll, 100ll));
-				if ((b_column_size > 1 or b_columns > 1) and temp_graphs.size() >= 1ll)
-					out += ' ' + Theme::c("inactive_fg") + graph_bg * 5 + Mv::l(5) + temp_color
-						+ temp_graphs.at(0)(safeVal(cpu.temp, 0), data_same or redraw);
-				out += temp_color + rjust(to_string(temp), 4) + Theme::c("main_fg") + unit;
+				const bool graph = b_column_size > 1 or b_columns > 1;
+				if (cpu_temps.empty()) {
+					out += Theme::c("inactive_fg") + string(graph ? 9 : 3, ' ') + "N/A";
+				} else {
+					const auto [temp, unit] = celsius_to(cpu_temps.back(), temp_scale);
+					const auto temp_color = Theme::g("temp").at(clamp(cpu_temps.back() * 100 / safe_cpu_temp_max, 0ll, 100ll));
+					if (graph and not temp_graphs.empty())
+						out += ' ' + Theme::c("inactive_fg") + graph_bg * 5 + Mv::l(5) + temp_color
+							+ temp_graphs.at(0)(cpu_temps, data_same or redraw);
+					out += temp_color + rjust(to_string(temp), 4) + Theme::c("main_fg") + unit;
+				}
 			}
 
 			if (show_watts) {
@@ -923,14 +929,14 @@ namespace Cpu {
 			out += rjust(to_string(safeVal(cpu.core_percent, n).back()), (b_column_size < 2 ? 3 : 4)) + Theme::c(enabled ? "main_fg" : "inactive_fg") + '%';
 
 			if (show_temps and not hide_cores) {
-				const auto core_temps = safeVal(cpu.temp, n + 1);
-				if (!core_temps.empty()) {
-					// FIXME: This should be checked during collection and just not be made available with
-					// something like `std::nullopt`.
+				const auto& core_temps = safeVal(cpu.temp, n + 1, no_temps);
+				if (core_temps.empty()) {
+					out += Theme::c("inactive_fg") + string(b_column_size > 1 ? 9 : 3, ' ') + "N/A";
+				} else {
 					const auto last_temp = core_temps.back();
 					const auto [temp, unit] = celsius_to(last_temp, temp_scale);
 					const auto temp_color = enabled ? Theme::g("temp").at(clamp(last_temp * 100 / safe_cpu_temp_max, 0ll, 100ll)) : Theme::c("inactive_fg");
-					if (b_column_size > 1 and std::cmp_greater_equal(temp_graphs.size(), n)) {
+					if (b_column_size > 1 and cmp_less(n + 1, temp_graphs.size())) {
 						fmt::format_to(
 							std::back_inserter(out),
 							" {}{}{}{}", Theme::c("inactive_fg"),
@@ -968,8 +974,30 @@ namespace Cpu {
 				load_avg += fmt::format(" {:.2f}", val);
 			}
 
-			int len = load_avg_pre.size() + load_avg.size();
-			out += Mv::to(b_y + cy, b_x + 1) + string(max(b_width - len - 2, 0), ' ') + Theme::c("main_fg") + Fx::b + load_avg_pre + Fx::ub + load_avg;
+			const int len = load_avg_pre.size() + load_avg.size();
+			int space = max(b_width - len - 2, 0);
+			out += Mv::to(b_y + cy, b_x + 1);
+			if (show_temps and not hide_cores and cpu.node_temp_max.size() > 1) {
+				string peaks;
+				int cells = 0;
+				for (const auto& [node, peak] : cpu.node_temp_max) {
+					const auto [temp, unit] = celsius_to(peak, temp_scale);
+					const auto label = fmt::format("N{} ", node);
+					const auto value = fmt::format("{}{}", temp, unit);
+					const auto& color = Theme::g("temp").at(clamp(peak * 100 / safe_cpu_temp_max, 0ll, 100ll));
+					peaks += Theme::c("main_fg") + label + color + value + ' ';
+					cells += label.size() + ulen(value) + 1;
+				}
+				if (cells <= space) {
+					space -= cells;
+					if (space >= 4) {
+						out += Theme::c("main_fg") + Fx::b + "Max " + Fx::ub;
+						space -= 4;
+					}
+					out += peaks;
+				}
+			}
+			out += string(space, ' ') + Theme::c("main_fg") + Fx::b + load_avg_pre + Fx::ub + load_avg;
 		}
 
 	#ifdef GPU_SUPPORT

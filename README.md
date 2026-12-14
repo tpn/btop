@@ -818,6 +818,14 @@ See [GPU compatibility](#gpu-compatibility) section for more about compiling wit
 
    Note that GNU make (`gmake`) is required to compile on FreeBSD.
 
+   On FreeBSD, open **Options → CPU → CPU sensor** to choose a logical CPU,
+   a NUMA node's hottest core, the overall maximum or average, or an ACPI thermal zone.
+   `Auto` uses the first readable ACPI zone and falls back to the average CPU temperature.
+   An unavailable selected sensor displays N/A. With core temperatures enabled on
+   systems with multiple NUMA nodes, `N0`, `N1` and so on show each node's hottest core
+   next to the load average when space allows. Use `sysctl dev.cpu.0.temperature` to check
+   whether FreeBSD exposes a temperature for CPU 0.
+
 <details>
 <summary>
 
